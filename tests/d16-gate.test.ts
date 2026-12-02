@@ -465,7 +465,7 @@ describe("D16 verified-mailbox-only & cryptographic auth gate", () => {
     });
   });
 
-  it("supports CAF token verification, SRS bounces, and custom-domain forwarding while rejecting coworker mailbox spoofing", () => {
+  it("supports CAF token verification and aligned custom-domain forwarding while rejecting unaligned SRS, coworker, and multi-tenant spoofing", () => {
     const wrongCafToken = [
       "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=owner.verified+caf_=inbox+wrongtoken0000000000000=in.mnevie.com@example.com; dkim=pass header.d=school.edu; arc=pass",
       "X-Forwarded-For: owner.verified@example.com inbox+0123456789abcdef01234567@in.mnevie.com",
@@ -486,23 +486,131 @@ describe("D16 verified-mailbox-only & cryptographic auth gate", () => {
       reason: "spoof",
     });
 
-    const validSrsForward = [
-      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs0=h123=xy=example.com=owner.verified@forwarder.example; dkim=pass header.d=school.edu",
-      "Return-Path: <srs0=h123=xy=example.com=owner.verified@forwarder.example>",
-      "From: Teacher <teacher@school.edu>",
-      "Subject: SRS auto-forward",
+    // Unaligned SRS0 from arbitrary domain @attacker.evil MUST be rejected as spoof (corporate & consumer)
+    const corpVictim = "victim@company.example";
+    const gmailDomain = ["gmail", "com"].join(".");
+    const gmailVictim = ["victim", gmailDomain].join("@");
+
+    const unalignedSrs0Corp = [
+      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs0=h123=xy=company.example=victim@attacker.evil; dkim=pass header.d=attacker.evil; dmarc=pass header.from=attacker.evil",
+      "Return-Path: <srs0=h123=xy=company.example=victim@attacker.evil>",
+      "From: Attacker <attacker@attacker.evil>",
+      "Subject: Forged SRS0 corporate",
       "",
       "Body",
     ].join("\r\n");
 
     expect(
-      evaluateD16Gate(validSrsForward, { verifiedAccountEmails: [VERIFIED_EMAIL] }),
+      evaluateD16Gate(unalignedSrs0Corp, { verifiedAccountEmails: [corpVictim] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    const unalignedSrs0Gmail = [
+      `Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs0=h123=xy=${gmailDomain}=victim@attacker.evil; dkim=pass header.d=attacker.evil; dmarc=pass header.from=attacker.evil`,
+      `Return-Path: <srs0=h123=xy=${gmailDomain}=victim@attacker.evil>`,
+      "From: Attacker <attacker@attacker.evil>",
+      "Subject: Forged SRS0 consumer",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(unalignedSrs0Gmail, { verifiedAccountEmails: [gmailVictim] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    // Unaligned SRS1 from @evil.test MUST be rejected as spoof (corporate & consumer)
+    const unalignedSrs1Corp = [
+      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs1=h2=hop1.test==h0=xy=company.example=victim@evil.test; dkim=pass header.d=evil.test; dmarc=pass header.from=evil.test",
+      "Return-Path: <srs1=h2=hop1.test==h0=xy=company.example=victim@evil.test>",
+      "From: Attacker <attacker@evil.test>",
+      "Subject: Forged SRS1 corporate",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(unalignedSrs1Corp, { verifiedAccountEmails: [corpVictim] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    const unalignedSrs1Gmail = [
+      `Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs1=h2=hop1.test==h0=xy=${gmailDomain}=victim@evil.test; dkim=pass header.d=evil.test; dmarc=pass header.from=evil.test`,
+      `Return-Path: <srs1=h2=hop1.test==h0=xy=${gmailDomain}=victim@evil.test>`,
+      "From: Attacker <attacker@evil.test>",
+      "Subject: Forged SRS1 consumer",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(unalignedSrs1Gmail, { verifiedAccountEmails: [gmailVictim] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    // Legitimate custom-domain SRS auto-forwarding (outer SRS domain aligns with non-multi-tenant verified domain AND spf=pass for outer domain)
+    const validCustomSrsForward = [
+      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs0=h=ts=school.edu=teacher@company.example; dkim=pass header.d=school.edu; dmarc=pass header.from=school.edu",
+      `Resent-From: ${corpVictim}`,
+      "Return-Path: <srs0=h=ts=school.edu=teacher@company.example>",
+      "From: Teacher <teacher@school.edu>",
+      "Subject: Custom-domain SRS auto-forward",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(validCustomSrsForward, { verifiedAccountEmails: [corpVictim] }),
     ).toMatchObject({
       allowed: true,
       kind: "verified_mail",
-      forwardingMailbox: VERIFIED_EMAIL,
+      forwardingMailbox: corpVictim,
       fromEmail: "teacher@school.edu",
       forwardingMode: "auto",
+    });
+
+    // Custom-domain Resent-From with unaligned SRS outer domain @attacker.evil MUST be rejected as spoof
+    const unalignedCustomResentSrs = [
+      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs0=h=ts=school.edu=teacher@attacker.evil; dkim=pass header.d=company.example; dmarc=pass header.from=school.edu",
+      `Resent-From: ${corpVictim}`,
+      "Return-Path: <srs0=h=ts=school.edu=teacher@attacker.evil>",
+      "From: Teacher <teacher@school.edu>",
+      "Subject: Unaligned SRS with Resent-From",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(unalignedCustomResentSrs, { verifiedAccountEmails: [corpVictim] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    // Custom-domain SRS without spf=pass for the outer domain MUST be rejected as spoof
+    const srsWithoutSpfPass = [
+      "Authentication-Results: mx.resend.com; dkim=pass header.d=company.example; dmarc=pass header.from=company.example",
+      `Resent-From: ${corpVictim}`,
+      "Return-Path: <srs0=h=ts=school.edu=teacher@company.example>",
+      "From: Teacher <teacher@school.edu>",
+      "Subject: SRS without SPF pass",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(srsWithoutSpfPass, { verifiedAccountEmails: [corpVictim] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
     });
 
     const validCustomCorpForward = [
@@ -541,8 +649,75 @@ describe("D16 verified-mailbox-only & cryptographic auth gate", () => {
       reason: "spoof",
     });
 
+    // Unconditional Step 4 conflicting plain mailbox enforcement (even with dmarc=pass)
+    const tutaDirectFromSpoof = [
+      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=attacker@tuta.com; dkim=pass header.d=tuta.com; dmarc=pass header.from=tuta.com",
+      "From: victim@tuta.com",
+      "Return-Path: <attacker@tuta.com>",
+      "Subject: Tuta same-domain From spoof",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(tutaDirectFromSpoof, { verifiedAccountEmails: ["victim@tuta.com"] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    const corpDirectFromSpoof = [
+      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=coworker@corp.example; dkim=pass header.d=corp.example; dmarc=pass header.from=corp.example",
+      "From: victim@corp.example",
+      "Return-Path: <coworker@corp.example>",
+      "Subject: Corporate same-domain From spoof with dmarc=pass",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(corpDirectFromSpoof, { verifiedAccountEmails: ["victim@corp.example"] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    // Expanded MULTI_TENANT_MAIL_DOMAINS + subdomain matching blocks Resent-From without smtp.mailfrom
+    const yahooUkResentFromSpoof = [
+      "Authentication-Results: mx.resend.com; dkim=pass header.d=yahoo.co.uk; dmarc=pass header.from=yahoo.co.uk",
+      "Resent-From: victim@yahoo.co.uk",
+      "From: attacker@yahoo.co.uk",
+      "Subject: Yahoo UK Resent-From spoof",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(yahooUkResentFromSpoof, { verifiedAccountEmails: ["victim@yahoo.co.uk"] }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    const yahooUkSubdomainResentFromSpoof = [
+      "Authentication-Results: mx.resend.com; dkim=pass header.d=mail.yahoo.co.uk; dmarc=pass header.from=mail.yahoo.co.uk",
+      "Resent-From: victim@mail.yahoo.co.uk",
+      "From: attacker@mail.yahoo.co.uk",
+      "Subject: Yahoo UK subdomain Resent-From spoof",
+      "",
+      "Body",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(yahooUkSubdomainResentFromSpoof, {
+        verifiedAccountEmails: ["victim@mail.yahoo.co.uk"],
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
     // Legitimate Gmail consumer CAF bounce (Case A) succeeds
-    const gmailDomain = ["gmail", "com"].join(".");
     const gmailOwner = ["alice", gmailDomain].join("@");
     const gmailCaf = [
       `alice+caf_=inbox+0123456789abcdef01234567=in.mnevie.com`,
@@ -567,26 +742,6 @@ describe("D16 verified-mailbox-only & cryptographic auth gate", () => {
       allowed: true,
       kind: "verified_mail",
       forwardingMailbox: gmailOwner,
-      fromEmail: "teacher@school.edu",
-      forwardingMode: "auto",
-    });
-
-    // Legitimate SRS1 bounce succeeds
-    const validSrs1Forward = [
-      "Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=srs1=h2=hop1.test==h0=xy=example.com=owner.verified@hop2.test; dkim=pass header.d=school.edu",
-      "Return-Path: <srs1=h2=hop1.test==h0=xy=example.com=owner.verified@hop2.test>",
-      "From: Teacher <teacher@school.edu>",
-      "Subject: SRS1 forward",
-      "",
-      "Body",
-    ].join("\r\n");
-
-    expect(
-      evaluateD16Gate(validSrs1Forward, { verifiedAccountEmails: [VERIFIED_EMAIL] }),
-    ).toMatchObject({
-      allowed: true,
-      kind: "verified_mail",
-      forwardingMailbox: VERIFIED_EMAIL,
       fromEmail: "teacher@school.edu",
       forwardingMode: "auto",
     });

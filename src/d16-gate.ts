@@ -66,8 +66,11 @@ const MULTI_TENANT_MAIL_DOMAINS = new Set([
   "gmail.com",
   "googlemail.com",
   "outlook.com",
+  "outlook.co.uk",
   "hotmail.com",
+  "hotmail.co.uk",
   "live.com",
+  "live.co.uk",
   "msn.com",
   "icloud.com",
   "me.com",
@@ -76,12 +79,42 @@ const MULTI_TENANT_MAIL_DOMAINS = new Set([
   "fastmail.fm",
   "proton.me",
   "protonmail.com",
+  "proton.ch",
   "pm.me",
+  "tuta.com",
+  "tutanota.com",
+  "tuta.io",
+  "hey.com",
   "yahoo.com",
+  "yahoo.co.uk",
+  "yahoo.fr",
+  "yahoo.de",
+  "yahoo.co.jp",
   "ymail.com",
   "aol.com",
-  "zoho.com",
+  "yandex.com",
+  "yandex.ru",
   "gmx.com",
+  "gmx.de",
+  "gmx.net",
+  "web.de",
+  "mailbox.org",
+  "migadu.com",
+  "runbox.com",
+  "startmail.com",
+  "zoho.com",
+  "zohomail.com",
+  "duck.com",
+  "comcast.net",
+  "verizon.net",
+  "att.net",
+  "sbcglobal.net",
+  "cox.net",
+  "btinternet.com",
+  "qq.com",
+  "163.com",
+  "mail.ru",
+  "naver.com",
   "mail.com",
   "resend.com",
   "sendgrid.net",
@@ -107,7 +140,8 @@ const PROVIDER_CONFIRMATION_SENDERS: ReadonlyMap<
 ]);
 
 function isMultiTenantMailDomain(domain: string): boolean {
-  const lower = domain.toLowerCase();
+  const lower = domain.trim().replace(/\.+$/, "").toLowerCase();
+  if (!lower) return false;
   for (const tenantDomain of MULTI_TENANT_MAIL_DOMAINS) {
     if (lower === tenantDomain || lower.endsWith(`.${tenantDomain}`)) {
       return true;
@@ -445,11 +479,12 @@ function parseCafBounceEmail(
   };
 }
 
-function parseSrsBounceEmail(rawAddress: string): { origEmail: string } | null {
+function parseSrsBounceEmail(rawAddress: string): { outerDomain: string; origEmail: string } | null {
   const email = extractBareEmailAddress(rawAddress);
   if (!email) return null;
   const atIdx = email.indexOf("@");
   const local = email.slice(0, atIdx).toLowerCase();
+  const outerDomain = email.slice(atIdx + 1).toLowerCase();
 
   if (local.startsWith("srs0=")) {
     const parts = local.slice(5).split("=");
@@ -460,7 +495,7 @@ function parseSrsBounceEmail(rawAddress: string): { origEmail: string } | null {
       return null;
     }
     const candidate = extractBareEmailAddress(`${origLocal}@${origDomain}`);
-    return candidate ? { origEmail: candidate } : null;
+    return candidate ? { outerDomain, origEmail: candidate } : null;
   }
 
   if (local.startsWith("srs1=")) {
@@ -481,7 +516,7 @@ function parseSrsBounceEmail(rawAddress: string): { origEmail: string } | null {
       return null;
     }
     const candidate = extractBareEmailAddress(`${origLocal}@${origDomain}`);
-    return candidate ? { origEmail: candidate } : null;
+    return candidate ? { outerDomain, origEmail: candidate } : null;
   }
 
   return null;
@@ -599,23 +634,46 @@ export function evaluateD16Gate(
     if (caf && caf.isExactTokenMatch && caf.baseEmail === targetVerifiedEmail) {
       return true;
     }
-    const srs = parseSrsBounceEmail(mailboxEmail);
-    if (srs && srs.origEmail === targetVerifiedEmail) {
-      return true;
-    }
     return false;
   };
 
-  const hasConflictingPlainMailbox = (targetVerifiedEmail: string): boolean => {
-    const envelopeEmails =
-      authEval.allSpfMailfroms.length > 0
-        ? authEval.allSpfMailfroms
-        : returnPathEmail
-          ? [returnPathEmail]
-          : [];
-    return envelopeEmails.some(
-      (mailbox) => !isAllowedMailboxForVerified(mailbox, targetVerifiedEmail),
+  const isAlignedCustomDomainSrs = (
+    srs: { outerDomain: string; origEmail: string },
+    verifiedDomain: string,
+    mailbox: string,
+  ): boolean => {
+    return (
+      !isMultiTenantMailDomain(verifiedDomain) &&
+      domainsAlign(verifiedDomain, srs.outerDomain) &&
+      authEval.summary.spf === "pass" &&
+      authEval.passingSpfDomains.some((d) => domainsAlign(srs.outerDomain, d)) &&
+      (authEval.allSpfMailfroms.length === 0 || authEval.passingSpfMailfroms.includes(mailbox))
     );
+  };
+
+  const hasConflictingPlainMailbox = (targetVerifiedEmail: string): boolean => {
+    const verifiedDomain = targetVerifiedEmail
+      .slice(targetVerifiedEmail.indexOf("@") + 1)
+      .toLowerCase();
+    const envelopeEmails = new Set<string>(authEval.allSpfMailfroms);
+    if (returnPathEmail) {
+      envelopeEmails.add(returnPathEmail);
+    }
+    if (envelopeEmails.size === 0) {
+      return false;
+    }
+
+    for (const mailbox of envelopeEmails) {
+      if (isAllowedMailboxForVerified(mailbox, targetVerifiedEmail)) {
+        continue;
+      }
+      const srs = parseSrsBounceEmail(mailbox);
+      if (srs && isAlignedCustomDomainSrs(srs, verifiedDomain, mailbox)) {
+        continue;
+      }
+      return true;
+    }
+    return false;
   };
 
   const explicitForwardingHeaders: Array<{ source: string; email: string }> = [];
@@ -672,43 +730,35 @@ export function evaluateD16Gate(
     }
   }
 
-  // 3B. Auto-forward Case B2: SRS-rewritten bounce encoding verifiedLocal & verifiedDomain
-  if (
-    authEval.summary.spf === "pass" &&
-    passingSpfMailfrom !== null &&
-    (returnPathEmail === null || returnPathEmail === passingSpfMailfrom)
-  ) {
-    const srs = parseSrsBounceEmail(passingSpfMailfrom);
-    if (srs) {
-      if (verifiedSet.has(srs.origEmail)) {
-        summary.forwardingHeaderUsed = "smtp-mailfrom-srs";
-        return {
-          allowed: true,
-          kind: "verified_mail",
-          forwardingMailbox: srs.origEmail,
-          fromEmail: fromEmail ?? srs.origEmail,
-          forwardingMode: "auto",
-          authSummary: summary,
-        };
-      }
-      if (isAliasOfVerifiedEmail(srs.origEmail, verifiedList)) {
-        summary.forwardingHeaderUsed = "smtp-mailfrom-srs";
+  // Reject unaligned SRS bounces claiming a verified (or alias) mailbox — NEVER trust
+  // srs0=/srs1= from an arbitrary outer domain as proof of verifiedAccountEmails ownership.
+  const srsEnvelopeCandidates = new Set<string>(authEval.allSpfMailfroms);
+  if (returnPathEmail) {
+    srsEnvelopeCandidates.add(returnPathEmail);
+  }
+  for (const envelopeCandidate of srsEnvelopeCandidates) {
+    const srs = parseSrsBounceEmail(envelopeCandidate);
+    if (!srs) continue;
+    if (verifiedSet.has(srs.origEmail) || isAliasOfVerifiedEmail(srs.origEmail, verifiedList)) {
+      const srsOrigDomain = srs.origEmail.slice(srs.origEmail.indexOf("@") + 1).toLowerCase();
+      if (!isAlignedCustomDomainSrs(srs, srsOrigDomain, envelopeCandidate)) {
         return {
           allowed: false,
-          reason: "alias_mismatch",
-          senderEmail: srs.origEmail,
+          reason: "spoof",
+          senderEmail: fromEmail ?? srs.origEmail,
           authSummary: summary,
         };
       }
     }
   }
 
-  // 3C. Direct envelope match: spf=pass smtp.mailfrom === verifiedEmail (and Return-Path matches if present)
+  // 3B. Direct envelope match: spf=pass smtp.mailfrom === verifiedEmail (and Return-Path matches if present)
   if (
     authEval.summary.spf === "pass" &&
     passingSpfMailfrom !== null &&
     (returnPathEmail === null || returnPathEmail === passingSpfMailfrom) &&
-    verifiedSet.has(passingSpfMailfrom)
+    verifiedSet.has(passingSpfMailfrom) &&
+    !hasConflictingPlainMailbox(passingSpfMailfrom)
   ) {
     const hasAutoHeaderForMailbox = explicitForwardingHeaders.some(
       (h) => h.email === passingSpfMailfrom,
@@ -845,10 +895,7 @@ export function evaluateD16Gate(
     };
   }
 
-  if (
-    (isMultiTenantMailDomain(verifiedDomain) || authEval.summary.dmarc !== "pass") &&
-    hasConflictingPlainMailbox(fromEmail)
-  ) {
+  if (hasConflictingPlainMailbox(fromEmail)) {
     return {
       allowed: false,
       reason: "spoof",
