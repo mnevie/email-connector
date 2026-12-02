@@ -37,6 +37,7 @@ export type ProcessEmailOutcome =
 
 export interface InboundEmailPipelineDeps {
   forwardingDomain: string;
+  trustedAuthResultsServId?: string;
   maxAttachmentBytes: number;
   resendClient: Pick<ResendReceivingClient, "getReceivingEmail" | "downloadRawEmail">;
   controlPlane: Pick<
@@ -113,6 +114,7 @@ export async function processInboundResendEmail(
     verifiedAccountEmails: resolved.verifiedAccountEmails,
     forwardingDomain: deps.forwardingDomain,
     addressToken,
+    trustedAuthResultsServId: deps.trustedAuthResultsServId,
   });
 
   if (!d16.allowed) {

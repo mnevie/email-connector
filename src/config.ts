@@ -10,6 +10,7 @@ export interface EmailConnectorConfig {
   ingestionApiBaseUrl: string;
   ingestionWorkloadAudience: string;
   forwardingDomain: string;
+  trustedAuthResultsServId?: string;
   maxWebhookBodyBytes: number;
   maxRawEmailBytes: number;
   maxAttachmentBytes: number;
@@ -51,6 +52,9 @@ export function loadConfig(
     forwardingDomain: (
       optionalNonEmpty(env.FORWARDING_DOMAIN) ?? "in.mnevie.com"
     ).toLowerCase(),
+    trustedAuthResultsServId: optionalNonEmpty(
+      env.TRUSTED_AUTH_RESULTS_SERV_ID,
+    )?.toLowerCase(),
     maxWebhookBodyBytes: parsePositiveInt(env.MAX_WEBHOOK_BODY_BYTES, 256 * 1024),
     maxRawEmailBytes: parsePositiveInt(env.MAX_RAW_EMAIL_BYTES, 30 * 1024 * 1024),
     maxAttachmentBytes: parsePositiveInt(env.MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024),

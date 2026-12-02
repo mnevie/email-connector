@@ -36,6 +36,8 @@ export interface ParsedEmailContent {
   hasCalendarAttachment: boolean;
 }
 
+const MAX_EMAIL_ATTACHMENTS = 50;
+
 const ALLOWED_EMAIL_MIME_TYPES = new Set([
   "application/pdf",
   "image/png",
@@ -75,7 +77,24 @@ export function htmlToPlainText(html: string): string {
   let out = html
     .replace(/<head[\s\S]*?<\/head>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
-    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "");
+
+  // Convert innermost <blockquote>...</blockquote> blocks first so nested replies preserve > quoting
+  const innermostBlockquote = /<blockquote\b[^>]*>((?:(?!<blockquote\b)[\s\S])*?)<\/blockquote>/gi;
+  while (innermostBlockquote.test(out)) {
+    innermostBlockquote.lastIndex = 0;
+    out = out.replace(innermostBlockquote, (_, inner: string) => {
+      const innerText = htmlToPlainText(inner);
+      if (!innerText) return "\n";
+      const quoted = innerText
+        .split("\n")
+        .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+        .join("\n");
+      return `\n${quoted}\n`;
+    });
+  }
+
+  out = out
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article)>/gi, "\n")
     .replace(/<li\b[^>]*>/gi, "• ")
@@ -374,9 +393,7 @@ export async function parseEmailMime(
     subject,
   });
 
-  const stripResult = forwardSplit.isManualForward
-    ? { cleanedText: forwardSplit.bodyText, quotedTextRemoved: false }
-    : stripQuotedReplyHistory(forwardSplit.bodyText);
+  const stripResult = stripQuotedReplyHistory(forwardSplit.bodyText);
 
   const attachments: EligibleEmailAttachment[] = [];
   let hasCalendarAttachment = false;
@@ -388,6 +405,9 @@ export async function parseEmailMime(
     const mimeType = normalizeMimeType(att.contentType ?? "", fileName);
     if (mimeType === "text/calendar") {
       hasCalendarAttachment = true;
+    }
+    if (attachments.length >= MAX_EMAIL_ATTACHMENTS) {
+      continue;
     }
     if (!ALLOWED_EMAIL_MIME_TYPES.has(mimeType)) {
       continue;
@@ -451,7 +471,7 @@ export async function buildEmailIngestEvent(params: {
   const isSelf = verifiedSet.has(senderEmail);
 
   const uploadedAttachments: MessageAttachment[] = [];
-  for (const att of parsed.attachments) {
+  for (const att of parsed.attachments.slice(0, MAX_EMAIL_ATTACHMENTS)) {
     const uploaded = await uploadAttachmentMedia({
       client: params.uploadClient,
       conversationExternalId,

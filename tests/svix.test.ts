@@ -100,6 +100,39 @@ describe("Svix HMAC verification & HTTP health/security gates", () => {
     }
   });
 
+  it("treats empty decoded Svix secret (whsec_) as unconfigured on BOTH /readyz and /webhooks/resend", async () => {
+    const config = {
+      ...loadConfig({}),
+      resendWebhookSecret: "whsec_",
+      resendApiKey: "test-api-key",
+    };
+    const handler = createEmailConnectorHttpHandler({ config });
+
+    const { createServer } = await import("node:http");
+    const server = createServer((req, res) => void handler(req, res));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const readyzRes = await fetch(`${baseUrl}/readyz`);
+      expect(readyzRes.status).toBe(503);
+
+      const webhookRes = await fetch(`${baseUrl}/webhooks/resend`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(webhookRes.status).toBe(503);
+      expect(await webhookRes.json()).toMatchObject({ error: "webhook_not_configured" });
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
+  });
+
   it("verifies Svix signature BEFORE JSON parsing and enforces 413 body size bounds", async () => {
     const nowSec = 1_764_672_000;
     const config = {

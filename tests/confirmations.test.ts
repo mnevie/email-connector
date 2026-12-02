@@ -49,4 +49,33 @@ describe("provider forwarding confirmation extractor", () => {
     });
     expect(res).toEqual({ matched: false });
   });
+
+  it("rejects non-provider phishing URLs containing provider names in path, query, or lookalike subdomains", () => {
+    expect(
+      extractForwardingConfirmation({
+        provider: "m365",
+        senderEmail: "no-reply@microsoft.com",
+        subject: "Forwarding notice",
+        text: "Click https://evil.example/outlook/phish to verify",
+      }),
+    ).toEqual({ matched: false });
+
+    expect(
+      extractForwardingConfirmation({
+        provider: "icloud",
+        senderEmail: "noreply@email.apple.com",
+        subject: "Forwarding notice",
+        text: "Click https://evil.example/?next=https://www.icloud.com/verify",
+      }),
+    ).toEqual({ matched: false });
+
+    expect(
+      extractForwardingConfirmation({
+        provider: "m365",
+        senderEmail: "no-reply@microsoft.com",
+        subject: "Forwarding notice",
+        text: "Click https://outlook.com.evil.example/verify",
+      }),
+    ).toEqual({ matched: false });
+  });
 });

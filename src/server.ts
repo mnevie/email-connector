@@ -12,12 +12,16 @@ import {
   type WorkloadTokenProvider,
 } from "./control-plane.js";
 import { processInboundResendEmail } from "./pipeline.js";
+import { MediaUploadError } from "./media-upload.js";
 import {
   RawEmailTooLargeError,
   ResendApiError,
   ResendReceivingClient,
 } from "./resend-client.js";
-import { verifySvixWebhookSignature } from "./svix.js";
+import {
+  isSvixSecretConfigured,
+  verifySvixWebhookSignature,
+} from "./svix.js";
 
 export const SERVICE_NAME = "mnevie-email-connector";
 
@@ -173,7 +177,8 @@ export function createEmailConnectorHttpHandler(deps: EmailConnectorServerDeps) 
         return;
       }
       const ready = Boolean(
-        config.resendWebhookSecret && (deps.resendClient || config.resendApiKey),
+        isSvixSecretConfigured(config.resendWebhookSecret) &&
+          (deps.resendClient || config.resendApiKey),
       );
       sendJson(
         res,
@@ -191,7 +196,7 @@ export function createEmailConnectorHttpHandler(deps: EmailConnectorServerDeps) 
         return;
       }
 
-      if (!config.resendWebhookSecret) {
+      if (!isSvixSecretConfigured(config.resendWebhookSecret)) {
         sendJson(res, 503, { error: "webhook_not_configured" });
         return;
       }
@@ -274,6 +279,7 @@ export function createEmailConnectorHttpHandler(deps: EmailConnectorServerDeps) 
         const outcome = await processInboundResendEmail(
           {
             forwardingDomain: config.forwardingDomain,
+            trustedAuthResultsServId: config.trustedAuthResultsServId,
             maxAttachmentBytes: config.maxAttachmentBytes,
             resendClient,
             controlPlane,
@@ -343,7 +349,10 @@ export function createEmailConnectorHttpHandler(deps: EmailConnectorServerDeps) 
           err instanceof ControlPlaneTransientError ||
           err instanceof ResendApiError ||
           (err instanceof IngestionApiClientError &&
-            (err.status >= 500 || err.status === 429))
+            (err.status >= 500 || err.status === 429)) ||
+          (err instanceof MediaUploadError &&
+            err.httpStatus !== undefined &&
+            (err.httpStatus >= 500 || err.httpStatus === 429))
         ) {
           log({
             event: "email_connector.webhook.transient_error",

@@ -3,6 +3,8 @@ import http from "node:http";
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { buildEmailIngestEvent, parseEmailMime } from "../src/mime-processor.js";
+import { ResendReceivingEmailSchema } from "../src/resend-client.js";
 import { createEmailConnectorServer } from "../src/server.js";
 import { signSvixWebhook } from "../src/svix.js";
 
@@ -13,6 +15,7 @@ const TEST_SECRET = [
 const FORWARD_TOKEN = "0123456789abcdef01234567";
 const FORWARD_ADDR = `inbox+${FORWARD_TOKEN}@in.mnevie.com`;
 const VERIFIED_EMAIL = "owner.verified@example.com";
+const CAF_BOUNCE = `owner.verified+caf_=inbox+${FORWARD_TOKEN}=in.mnevie.com@example.com`;
 const INSTALLATION_ID = "11111111-1111-4111-8111-111111111111";
 const FORWARDING_ADDRESS_ID = "22222222-2222-4222-8222-222222222222";
 const WIF_TOKEN = "oidc-wif-assertion-test";
@@ -390,8 +393,9 @@ describe("MIME processor, attachment uploads, D23 cap & @mnevie/ingestion-client
         subject: "Re: School Trip",
         raw: buildMultipartMime({
           headers: {
-            "Authentication-Results": `mx.resend.com; spf=pass; dkim=pass header.d=school.example; arc=pass`,
+            "Authentication-Results": `mx.resend.com; spf=pass smtp.mailfrom=${CAF_BOUNCE}; dkim=pass header.d=school.example; arc=pass`,
             "ARC-Seal": "i=1; a=rsa-sha256; cv=pass; d=google.com;",
+            "Return-Path": `<${CAF_BOUNCE}>`,
             "X-Forwarded-For": `${VERIFIED_EMAIL} ${FORWARD_ADDR}`,
             From: "Teacher <teacher@school.example>",
             To: VERIFIED_EMAIL,
@@ -419,8 +423,9 @@ describe("MIME processor, attachment uploads, D23 cap & @mnevie/ingestion-client
         subject: "Re: School Trip",
         raw: buildMultipartMime({
           headers: {
-            "Authentication-Results": `mx.resend.com; spf=pass; dkim=pass header.d=school.example; arc=pass`,
+            "Authentication-Results": `mx.resend.com; spf=pass smtp.mailfrom=${CAF_BOUNCE}; dkim=pass header.d=school.example; arc=pass`,
             "ARC-Seal": "i=1; a=rsa-sha256; cv=pass; d=google.com;",
+            "Return-Path": `<${CAF_BOUNCE}>`,
             "X-Forwarded-For": `${VERIFIED_EMAIL} ${FORWARD_ADDR}`,
             From: "Teacher <teacher@school.example>",
             To: VERIFIED_EMAIL,
@@ -485,8 +490,9 @@ describe("MIME processor, attachment uploads, D23 cap & @mnevie/ingestion-client
         subject: "Your login verification code",
         raw: buildMultipartMime({
           headers: {
-            "Authentication-Results": `mx.resend.com; spf=pass; dkim=pass header.d=google.com`,
+            "Authentication-Results": `mx.resend.com; spf=pass smtp.mailfrom=${CAF_BOUNCE}; dkim=pass header.d=google.com; arc=pass`,
             "ARC-Seal": "i=1; a=rsa-sha256; cv=pass; d=google.com;",
+            "Return-Path": `<${CAF_BOUNCE}>`,
             "X-Forwarded-For": `${VERIFIED_EMAIL} ${FORWARD_ADDR}`,
             From: "no-reply@bank.example",
             To: VERIFIED_EMAIL,
@@ -579,6 +585,251 @@ describe("MIME processor, attachment uploads, D23 cap & @mnevie/ingestion-client
       );
       await new Promise<void>((resolve, reject) =>
         mockBackendServer.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
+  });
+
+  it("strips quoted reply history on manual Fwd (plain text & HTML blockquote), caps attachments at 50, tolerates Resend headers, and returns 503 on GCS 500/429", async () => {
+    // 1. Plain-text manual Fwd with userNote + quoted reply block
+    const manualFwdPlainRaw = buildMultipartMime({
+      headers: {
+        From: VERIFIED_EMAIL,
+        To: FORWARD_ADDR,
+        Subject: "Fwd: Contract Review",
+        "Message-ID": "<manual-fwd-plain@example.com>",
+        Date: "Wed, 02 Dec 2026 11:00:00 +0000",
+      },
+      textBody: [
+        "Please review the attached contract before Friday.",
+        "",
+        "---------- Forwarded message ---------",
+        "From: Alice <alice@clinic.example>",
+        "Subject: Contract Review",
+        "",
+        "Updated terms are ready for review.",
+        "",
+        "On Mon, Dec 1, 2026 at 9:00 AM Bob wrote:",
+        "> Old draft terms that should be stripped.",
+      ].join("\n"),
+    });
+
+    const parsedPlain = await parseEmailMime(manualFwdPlainRaw, {
+      verifiedAccountEmails: [VERIFIED_EMAIL],
+    });
+    expect(parsedPlain.isManualForward).toBe(true);
+    expect(parsedPlain.userNote).toBe("Please review the attached contract before Friday.");
+    expect(parsedPlain.quotedTextRemoved).toBe(true);
+    expect(parsedPlain.textBody).toContain("Updated terms are ready for review.");
+    expect(parsedPlain.textBody).not.toContain("Old draft terms");
+
+    // 2. HTML-only manual Fwd with <blockquote> (no literal &gt;)
+    const manualFwdHtmlRaw = buildMultipartMime({
+      headers: {
+        From: VERIFIED_EMAIL,
+        To: FORWARD_ADDR,
+        Subject: "Fwd: Project Timeline",
+        "Message-ID": "<manual-fwd-html@example.com>",
+        Date: "Wed, 02 Dec 2026 11:05:00 +0000",
+      },
+      htmlBody: [
+        "<div><p>FYI see timeline below.</p>",
+        "<p>---------- Forwarded message ---------</p>",
+        "<p>From: Carol &lt;carol@vendor.example&gt;</p>",
+        "<p>Timeline is confirmed for Thursday.</p>",
+        "<p>On Dec 1, Dan wrote:</p>",
+        "<blockquote><p>Are we still targeting Wednesday?</p></blockquote>",
+        "</div>",
+      ].join(""),
+    });
+
+    const parsedHtml = await parseEmailMime(manualFwdHtmlRaw, {
+      verifiedAccountEmails: [VERIFIED_EMAIL],
+    });
+    expect(parsedHtml.isManualForward).toBe(true);
+    expect(parsedHtml.userNote).toBe("FYI see timeline below.");
+    expect(parsedHtml.quotedTextRemoved).toBe(true);
+    expect(parsedHtml.textBody).toContain("Timeline is confirmed for Thursday.");
+    expect(parsedHtml.textBody).not.toContain("Are we still targeting Wednesday?");
+
+    // 3. Attachment cap <= 50 before GCS upload
+    const fiftyFiveAttachments = Array.from({ length: 55 }, (_, i) => ({
+      fileName: `doc-${i + 1}.pdf`,
+      mimeType: "application/pdf",
+      content: Buffer.from(`%PDF-1.4\n%${i + 1}\n`),
+    }));
+    const manyAttRaw = buildMultipartMime({
+      headers: {
+        From: VERIFIED_EMAIL,
+        To: FORWARD_ADDR,
+        Subject: "Many attachments",
+        "Message-ID": "<many-att@example.com>",
+      },
+      textBody: "See docs",
+      attachments: fiftyFiveAttachments,
+    });
+    const parsedMany = await parseEmailMime(manyAttRaw, {
+      verifiedAccountEmails: [VERIFIED_EMAIL],
+    });
+    expect(parsedMany.attachments).toHaveLength(50);
+
+    let uploadCalls = 0;
+    const event = await buildEmailIngestEvent({
+      emailId: "em_many",
+      parsed: parsedMany,
+      forwardingMode: "manual",
+      listUnsubscribe: false,
+      verifiedAccountEmails: [VERIFIED_EMAIL],
+      uploadClient: {
+        createMediaUpload: async (req) => {
+          uploadCalls += 1;
+          return {
+            mediaRef: `med_${uploadCalls}`,
+            uploadUrl: `https://uploads.example/${uploadCalls}`,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            headers: { "Content-Type": req.mimeType },
+            maxBytes: 25 * 1024 * 1024,
+          };
+        },
+      },
+      fetchImpl: async () => new Response(null, { status: 200 }),
+    });
+    expect(uploadCalls).toBe(50);
+    if (event.kind !== "message.created") throw new Error("Expected message.created");
+    expect(event.message.attachments).toHaveLength(50);
+
+    // 4. ResendReceivingEmailSchema accepts flexible/array/null headers
+    expect(
+      ResendReceivingEmailSchema.parse({
+        id: "em_hdrs",
+        to: [FORWARD_ADDR],
+        headers: { received: ["hop1", "hop2"], subject: "Hello", extra: null },
+      }),
+    ).toMatchObject({ id: "em_hdrs" });
+    expect(
+      ResendReceivingEmailSchema.parse({
+        id: "em_hdrs_null",
+        to: [FORWARD_ADDR],
+        headers: null,
+      }),
+    ).toMatchObject({ id: "em_hdrs_null" });
+
+    // 5. GCS 500/429 upload failure maps to 503 upstream_unavailable
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rawWithPdf = buildMultipartMime({
+      headers: {
+        "Authentication-Results": `mx.resend.com; spf=pass smtp.mailfrom=${VERIFIED_EMAIL}; dkim=pass header.d=example.com; dmarc=pass`,
+        From: VERIFIED_EMAIL,
+        "Return-Path": `<${VERIFIED_EMAIL}>`,
+        To: FORWARD_ADDR,
+        Subject: "GCS failure test",
+        "Message-ID": "<gcs-fail@example.com>",
+      },
+      textBody: "See PDF",
+      attachments: [
+        {
+          fileName: "fail.pdf",
+          mimeType: "application/pdf",
+          content: Buffer.from("%PDF-1.4\n"),
+        },
+      ],
+    });
+
+    const gcsFailMock = http.createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "PUT" && url.pathname === "/gcs-503") {
+        res.writeHead(500);
+        res.end("gcs error");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => gcsFailMock.listen(0, "127.0.0.1", resolve));
+    const gcsPort = (gcsFailMock.address() as { port: number }).port;
+
+    const connectorServer = createEmailConnectorServer({
+      config: {
+        ...loadConfig({}),
+        resendWebhookSecret: TEST_SECRET,
+        resendApiKey: "test-key",
+      },
+      resendClient: {
+        getReceivingEmail: async () => ({
+          id: "em_gcs_500",
+          to: [FORWARD_ADDR],
+          subject: "GCS failure test",
+          created_at: "2026-12-02T11:10:00.000Z",
+          raw: { download_url: "https://resend.example/raw" },
+        }),
+        downloadRawEmail: async () => rawWithPdf,
+      },
+      controlPlane: {
+        resolveForwardingToken: async () => ({
+          found: true,
+          installationId: INSTALLATION_ID,
+          forwardingAddressId: FORWARDING_ADDRESS_ID,
+          status: "active",
+          verifiedAccountEmails: [VERIFIED_EMAIL],
+          excludedSenders: [],
+          dailyCap: 150,
+          processedCountToday: 0,
+          processedCountDate: "2026-12-02",
+        }),
+        recordDisposition: async () => ({
+          allowed: true,
+          disposition: "processed",
+          processedCountToday: 1,
+          dailyCap: 150,
+          remainingToday: 149,
+          dateStr: "2026-12-02",
+        }),
+        createInstallationClient: () =>
+          ({
+            createMediaUpload: async () => ({
+              mediaRef: "med_fail",
+              uploadUrl: `http://127.0.0.1:${gcsPort}/gcs-503`,
+              expiresAt: new Date((nowSec + 600) * 1000).toISOString(),
+              headers: { "Content-Type": "application/pdf" },
+              maxBytes: 1024 * 1024,
+            }),
+          }) as never,
+        invalidateInstallationToken: () => {},
+      },
+      nowSec: () => nowSec,
+      log: () => {},
+    });
+
+    await new Promise<void>((resolve) => connectorServer.listen(0, "127.0.0.1", resolve));
+    const port = (connectorServer.address() as { port: number }).port;
+    try {
+      const payload = JSON.stringify({
+        type: "email.received",
+        data: { email_id: "em_gcs_500", to: [FORWARD_ADDR] },
+      });
+      const sig = signSvixWebhook({
+        secret: TEST_SECRET,
+        svixId: "svix_gcs_500",
+        svixTimestamp: nowSec,
+        rawBody: payload,
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/webhooks/resend`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "svix-id": "svix_gcs_500",
+          "svix-timestamp": String(nowSec),
+          "svix-signature": sig,
+        },
+        body: payload,
+      });
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: "upstream_unavailable" });
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        connectorServer.close((err) => (err ? reject(err) : resolve())),
+      );
+      await new Promise<void>((resolve, reject) =>
+        gcsFailMock.close((err) => (err ? reject(err) : resolve())),
       );
     }
   });

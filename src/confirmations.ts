@@ -11,10 +11,10 @@ export interface ExtractedConfirmation {
 export type ConfirmationExtractResult = ExtractedConfirmation | { matched: false };
 
 const GOOGLE_CONFIRM_URL_REGEX =
-  /https:\/\/mail(?:-settings)?\.google\.com\/mail\/[^\s<>"')]+/i;
+  /(?:^|[\s<>"'(])(https:\/\/mail(?:-settings)?\.google\.com\/mail\/[^\s<>"')]+)/i;
 
 const GENERIC_CONFIRM_URL_REGEX =
-  /https:\/\/(?:[^\s<>"')]*(?:apple|icloud|microsoft|office|live|outlook)[^\s<>"')]*\/[^\s<>"')]+)/i;
+  /(?:^|[\s<>"'(])(https:\/\/(?:[a-z0-9-]+\.)*(?:apple\.com|icloud\.com|microsoft\.com|office\.com|live\.com|outlook\.com)\/[^\s<>"')]+)/i;
 
 const CONFIRMATION_CODE_PATTERNS = [
   /confirmation\s+code\s*[:#-]?\s*(\d{6,12})\b/i,
@@ -65,13 +65,13 @@ export function extractForwardingConfirmation(params: {
   let confirmationUrl: string | undefined;
   if (params.provider === "gmail") {
     const match = GOOGLE_CONFIRM_URL_REGEX.exec(combinedText);
-    if (match?.[0]) {
-      confirmationUrl = match[0].replace(/[.,;]+$/, "");
+    if (match?.[1]) {
+      confirmationUrl = match[1].replace(/[.,;]+$/, "");
     }
   } else {
     const match = GENERIC_CONFIRM_URL_REGEX.exec(combinedText);
-    if (match?.[0]) {
-      confirmationUrl = match[0].replace(/[.,;]+$/, "");
+    if (match?.[1]) {
+      confirmationUrl = match[1].replace(/[.,;]+$/, "");
     }
   }
 

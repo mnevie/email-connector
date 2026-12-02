@@ -19,6 +19,11 @@ function decodeSvixSecret(secret: string): Buffer {
   return Buffer.from(base64Part, "base64");
 }
 
+export function isSvixSecretConfigured(secret: string | undefined): boolean {
+  if (!secret || !secret.trim()) return false;
+  return decodeSvixSecret(secret).byteLength > 0;
+}
+
 export function signSvixWebhook(params: {
   secret: string;
   svixId: string;
