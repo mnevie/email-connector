@@ -1,0 +1,83 @@
+name: Deploy Email Connector
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  gate:
+    name: Check deployment configuration
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEPLOY_ON_MAIN: ${{ vars.DEPLOY_ON_MAIN }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          if [[ -n "$GCP_PROJECT_ID" && ( "$EVENT_NAME" == "workflow_dispatch" || "$DEPLOY_ON_MAIN" == "true" ) ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-deploy:
+    name: Build, Push & Rollout Email Connector
+    needs: [verify, gate]
+    if: needs.gate.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-email-connector-${{ vars.GKE_CLUSTER_NAME }}-${{ vars.GKE_NAMESPACE }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Configure Artifact Registry Docker auth
+        run: gcloud auth configure-docker "${{ vars.GAR_LOCATION }}-docker.pkg.dev" --quiet
+
+      - uses: docker/build-push-action@v6
+        id: image
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ${{ vars.GAR_LOCATION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GAR_REPOSITORY }}/email-connector:${{ github.sha }}
+          cache-from: type=gha,scope=email-connector
+          cache-to: type=gha,mode=max,scope=email-connector
+
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER_NAME }}
+          location: ${{ vars.GCP_REGION }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+
+      - name: Rollout GKE Deployment
+        env:
+          IMAGE_REF: ${{ vars.GAR_LOCATION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GAR_REPOSITORY }}/email-connector@${{ steps.image.outputs.digest }}
+          K8S_NAMESPACE: ${{ vars.GKE_NAMESPACE || 'email-connector' }}
+          K8S_DEPLOYMENT: ${{ vars.K8S_DEPLOYMENT || 'email-connector' }}
+          K8S_CONTAINER: ${{ vars.K8S_CONTAINER || 'email-connector' }}
+        run: |
+          kubectl -n "$K8S_NAMESPACE" set image "deployment/${K8S_DEPLOYMENT}" "${K8S_CONTAINER}=${IMAGE_REF}"
+          kubectl -n "$K8S_NAMESPACE" rollout status "deployment/${K8S_DEPLOYMENT}" --timeout=5m

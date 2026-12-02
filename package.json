@@ -1,0 +1,49 @@
+{
+  "name": "@mnevie/email-connector",
+  "version": "0.1.0",
+  "description": "Mnevie hosted stateless inbound email connector (Apache-2.0)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mnevie/email-connector.git"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint:eslint": "eslint .",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "lint": "pnpm run lint:eslint && pnpm run check:boundaries",
+    "test:boundaries": "node --test scripts/check-boundaries.test.mjs",
+    "test:unit": "vitest run tests",
+    "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit"
+  },
+  "dependencies": {
+    "@mnevie/ingestion-client": "0.2.0",
+    "@mnevie/ingestion-protocol": "0.2.0",
+    "mailparser": "^3.15.1",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.15.0",
+    "@types/mailparser": "^3.9.0",
+    "@types/node": "^22.10.2",
+    "eslint": "^9.15.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.15.0",
+    "vitest": "^2.1.8"
+  }
+}
