@@ -1,0 +1,160 @@
+import { z } from "zod";
+
+export const EMAIL_QUARANTINE_REASONS = [
+  "foreign_sender",
+  "alias_mismatch",
+  "auth_failed",
+  "spoof",
+] as const;
+export type EmailQuarantineReason = (typeof EMAIL_QUARANTINE_REASONS)[number];
+export const EmailQuarantineReasonSchema = z.enum(EMAIL_QUARANTINE_REASONS);
+
+export const EMAIL_FORWARDING_PROVIDERS = [
+  "gmail",
+  "icloud",
+  "m365",
+  "other",
+] as const;
+export type EmailForwardingProvider = (typeof EMAIL_FORWARDING_PROVIDERS)[number];
+export const EmailForwardingProviderSchema = z.enum(EMAIL_FORWARDING_PROVIDERS);
+
+export const EMAIL_DISPOSITIONS = [
+  "processed",
+  "skipped_security",
+  "skipped_newsletter",
+  "skipped_excluded",
+  "quarantined",
+  "capped",
+  "confirmation",
+] as const;
+export type EmailDisposition = (typeof EMAIL_DISPOSITIONS)[number];
+export const EmailDispositionSchema = z.enum(EMAIL_DISPOSITIONS);
+
+export const EmailResolveRequestSchema = z
+  .object({
+    addressToken: z
+      .string()
+      .trim()
+      .min(8)
+      .max(128)
+      .regex(/^[a-z0-9_-]+$/i, "Invalid addressToken format"),
+  })
+  .strict();
+export type EmailResolveRequest = z.infer<typeof EmailResolveRequestSchema>;
+
+export const EmailResolveResponseSchema = z.discriminatedUnion("found", [
+  z.object({
+    found: z.literal(false),
+  }),
+  z.object({
+    found: z.literal(true),
+    installationId: z.string().uuid(),
+    forwardingAddressId: z.string().uuid(),
+    status: z.enum(["active", "disabled"]),
+    verifiedAccountEmails: z.array(z.string().email()),
+    excludedSenders: z.array(z.string()),
+    dailyCap: z.number().int().positive(),
+    processedCountToday: z.number().int().nonnegative(),
+    processedCountDate: z.string().nullable(),
+  }),
+]);
+export type EmailResolveResponse = z.infer<typeof EmailResolveResponseSchema>;
+
+export const EmailDispositionRequestSchema = z
+  .object({
+    installationId: z.string().uuid(),
+    forwardingAddressId: z.string().uuid(),
+    disposition: EmailDispositionSchema,
+    senderEmail: z.string().trim().min(1).max(320).optional(),
+    reason: EmailQuarantineReasonSchema.optional(),
+    subjectPreview: z.string().max(240).optional(),
+    authSummary: z.record(z.unknown()).optional(),
+    provider: EmailForwardingProviderSchema.optional(),
+    confirmationCode: z.string().trim().min(1).max(128).optional(),
+    confirmationUrl: z
+      .string()
+      .url()
+      .max(2048)
+      .refine((url) => /^https?:\/\//i.test(url), "confirmationUrl must use http or https")
+      .optional(),
+  })
+  .strict();
+export type EmailDispositionRequest = z.infer<typeof EmailDispositionRequestSchema>;
+
+export const EmailDispositionResponseSchema = z.object({
+  allowed: z.boolean(),
+  disposition: EmailDispositionSchema,
+  processedCountToday: z.number().int().nonnegative(),
+  dailyCap: z.number().int().positive(),
+  remainingToday: z.number().int().nonnegative(),
+  dateStr: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  reason: z.string().nullable().optional(),
+  recordId: z.string().uuid().nullable().optional(),
+});
+export type EmailDispositionResponse = z.infer<typeof EmailDispositionResponseSchema>;
+
+export const ResendEmailReceivedDataSchema = z.object({
+  email_id: z.string().min(1),
+  created_at: z.string().optional(),
+  from: z.string().optional(),
+  to: z.array(z.string()).default([]),
+  cc: z.array(z.string()).optional(),
+  bcc: z.array(z.string()).optional(),
+  subject: z.string().optional(),
+  message_id: z.string().optional(),
+});
+
+export const ResendWebhookEventSchema = z.object({
+  type: z.string().min(1),
+  created_at: z.string().optional(),
+  data: z.record(z.unknown()),
+});
+export type ResendWebhookEvent = z.infer<typeof ResendWebhookEventSchema>;
+
+export function sanitizeEmailSubjectPreview(
+  subject: string | null | undefined,
+): string | undefined {
+  if (typeof subject !== "string") return undefined;
+  const cleaned = Array.from(subject)
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127 ? " " : ch;
+    })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, 160);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function extractBareEmailAddress(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const angleMatch = /<([^<>@\s]+@[^<>@\s]+)>/.exec(trimmed);
+  const candidate = (angleMatch?.[1] ?? trimmed).trim().toLowerCase();
+  if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+export function extractForwardingAddressToken(
+  recipients: readonly string[],
+  forwardingDomain = "in.mnevie.com",
+): string | null {
+  const domainRegex = escapeRegExp(forwardingDomain.trim().toLowerCase());
+  const tokenRegex = new RegExp(`^inbox\\+([a-z0-9_-]{8,128})@${domainRegex}$`, "i");
+  for (const recipient of recipients) {
+    const email = extractBareEmailAddress(recipient);
+    if (!email) continue;
+    const match = tokenRegex.exec(email);
+    if (match?.[1]) {
+      return match[1].toLowerCase();
+    }
+  }
+  return null;
+}
