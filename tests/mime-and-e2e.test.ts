@@ -4,6 +4,7 @@ import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { buildEmailIngestEvent, parseEmailMime } from "../src/mime-processor.js";
+import { processInboundResendEmail } from "../src/pipeline.js";
 import { ResendReceivingEmailSchema } from "../src/resend-client.js";
 import { createEmailConnectorServer } from "../src/server.js";
 import { signSvixWebhook } from "../src/svix.js";
@@ -832,5 +833,93 @@ describe("MIME processor, attachment uploads, D23 cap & @mnevie/ingestion-client
         gcsFailMock.close((err) => (err ? reject(err) : resolve())),
       );
     }
+  });
+
+  it("processes Gmail unverified-forwarding.1e100.net spf=softfail CAF emails when FCrDNS verifies", async () => {
+    const gmailDomain = ["gmail", "com"].join(".");
+    const gmailOwner = ["alice", gmailDomain].join("@");
+    const gmailCaf = [
+      `alice+caf_=inbox+${FORWARD_TOKEN}=in.mnevie.com`,
+      gmailDomain,
+    ].join("@");
+    const testIp = "198.51.100.66";
+
+    const rawMime = buildMultipartMime({
+      headers: {
+        "Received-SPF": `softfail (receive.forge.rmta.net: spf softfail for domain of ${gmailDomain}) client-ip=${testIp}; envelope-from=${gmailCaf}; helo=66.r1.unverified-forwarding.1e100.net;`,
+        "Authentication-Results": `receive.forge.rmta.net; spf=softfail smtp.mailfrom=${gmailCaf}; dkim=pass header.d=travel.example; dmarc=none header.from=travel.example`,
+        "Return-Path": `<${gmailCaf}>`,
+        "X-Forwarded-For": `${gmailOwner} ${FORWARD_ADDR}`,
+        From: "Travel Agency <sales@travel.example>",
+        To: gmailOwner,
+        Subject: "=?utf-8?B?UkU6IEZhbWlseSBUcmlw?=",
+        "Message-ID": "<unverified-fwd-e2e@travel.example>",
+      },
+      textBody: "Your updated itinerary is ready.",
+    });
+
+    const ingestedEvents: unknown[] = [];
+    const verifiedIps: string[] = [];
+    const outcome = await processInboundResendEmail(
+      {
+        forwardingDomain: "in.mnevie.com",
+        maxAttachmentBytes: 25 * 1024 * 1024,
+        resendClient: {
+          getReceivingEmail: async () => ({
+            id: "em_unverified_fwd",
+            to: [FORWARD_ADDR],
+            subject: "RE: Family Trip",
+            created_at: "2026-12-04T09:40:16.000Z",
+            raw: { download_url: "https://resend.example/raw/em_unverified_fwd" },
+          }),
+          downloadRawEmail: async () => rawMime,
+        },
+        controlPlane: {
+          resolveForwardingToken: async () => ({
+            found: true,
+            installationId: INSTALLATION_ID,
+            forwardingAddressId: FORWARDING_ADDRESS_ID,
+            status: "active",
+            verifiedAccountEmails: [gmailOwner],
+            excludedSenders: [],
+            dailyCap: 150,
+            processedCountToday: 0,
+            processedCountDate: "2026-12-04",
+          }),
+          recordDisposition: async () => ({
+            allowed: true,
+            disposition: "processed",
+            processedCountToday: 1,
+            dailyCap: 150,
+            remainingToday: 149,
+            dateStr: "2026-12-04",
+          }),
+          createInstallationClient: () =>
+            ({
+              ingestEvents: async (events: unknown[]) => {
+                ingestedEvents.push(...events);
+                return { receipts: [{ receiptId: "rcpt_unverified_fwd" }] };
+              },
+            }) as never,
+          invalidateInstallationToken: () => {},
+        },
+        verifyUnverifiedForwardingIp: async (ip) => {
+          verifiedIps.push(ip);
+          return ip === testIp;
+        },
+      },
+      {
+        emailId: "em_unverified_fwd",
+        to: [FORWARD_ADDR],
+      },
+    );
+
+    expect(verifiedIps).toEqual([testIp]);
+    expect(ingestedEvents).toHaveLength(1);
+    expect(outcome).toMatchObject({
+      status: "processed",
+      sourceEventId: "<unverified-fwd-e2e@travel.example>",
+      receiptId: "rcpt_unverified_fwd",
+    });
   });
 });
