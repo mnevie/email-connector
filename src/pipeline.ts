@@ -7,7 +7,12 @@ import {
   type EmailQuarantineReason,
 } from "./contracts.js";
 import type { ControlPlaneClient } from "./control-plane.js";
-import { evaluateD16Gate, parseRawRfc5322Headers } from "./d16-gate.js";
+import {
+  evaluateD16Gate,
+  extractGoogleUnverifiedForwardingCandidateIp,
+  parseRawRfc5322Headers,
+  verifyGoogleUnverifiedForwardingIp,
+} from "./d16-gate.js";
 import { buildEmailIngestEvent, parseEmailMime } from "./mime-processor.js";
 import { evaluateEmailPrefilter } from "./prefilter.js";
 import type { ResendReceivingClient } from "./resend-client.js";
@@ -48,6 +53,7 @@ export interface InboundEmailPipelineDeps {
     | "invalidateInstallationToken"
   >;
   fetchImpl?: typeof fetch;
+  verifyUnverifiedForwardingIp?: (ip: string) => Promise<boolean>;
 }
 
 export async function processInboundResendEmail(
@@ -106,15 +112,32 @@ export async function processInboundResendEmail(
   const rawMime = await deps.resendClient.downloadRawEmail(emailDetail.raw.download_url);
   const headers = parseRawRfc5322Headers(rawMime);
   const subjectPreview = sanitizeEmailSubjectPreview(
-    headers.getFirst("subject") ?? emailDetail.subject ?? webhookData.subject,
+    emailDetail.subject ?? webhookData.subject ?? headers.getFirst("subject"),
   );
 
   // 1. D16 strict verified-mailbox + cryptographic auth gate
+  const candidateUnverifiedIp = extractGoogleUnverifiedForwardingCandidateIp(headers, {
+    verifiedAccountEmails: resolved.verifiedAccountEmails,
+    forwardingDomain: deps.forwardingDomain,
+    addressToken,
+    trustedAuthResultsServId: deps.trustedAuthResultsServId,
+  });
+  let verifiedGoogleUnverifiedForwardingIps: Set<string> | undefined;
+  if (candidateUnverifiedIp !== null) {
+    const verifyIp = deps.verifyUnverifiedForwardingIp ?? verifyGoogleUnverifiedForwardingIp;
+    if (await verifyIp(candidateUnverifiedIp)) {
+      verifiedGoogleUnverifiedForwardingIps = new Set([candidateUnverifiedIp]);
+    }
+  }
+
   const d16 = evaluateD16Gate(rawMime, {
     verifiedAccountEmails: resolved.verifiedAccountEmails,
     forwardingDomain: deps.forwardingDomain,
     addressToken,
     trustedAuthResultsServId: deps.trustedAuthResultsServId,
+    ...(verifiedGoogleUnverifiedForwardingIps
+      ? { verifiedGoogleUnverifiedForwardingIps }
+      : {}),
   });
 
   if (!d16.allowed) {

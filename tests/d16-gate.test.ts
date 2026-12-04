@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { evaluateD16Gate } from "../src/d16-gate.js";
+import { sanitizeEmailSubjectPreview } from "../src/contracts.js";
+import {
+  evaluateD16Gate,
+  extractGoogleUnverifiedForwardingCandidateIp,
+  verifyGoogleUnverifiedForwardingIp,
+} from "../src/d16-gate.js";
 
 const VERIFIED_EMAIL = "owner.verified@example.com";
 
@@ -745,5 +750,199 @@ describe("D16 verified-mailbox-only & cryptographic auth gate", () => {
       fromEmail: "teacher@school.edu",
       forwardingMode: "auto",
     });
+  });
+
+  it("allows auto-forwarded mail when diagnostic ARC-Seal cv=fail is present but receiving MTA Authentication-Results passes", () => {
+    const gmailDomain = ["gmail", "com"].join(".");
+    const gmailOwner = ["alice", gmailDomain].join("@");
+    const gmailCaf = [
+      `alice+caf_=inbox+0123456789abcdef01234567=in.mnevie.com`,
+      gmailDomain,
+    ].join("@");
+
+    const diagnosticArcFailRaw = [
+      `Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=${gmailCaf}; dkim=pass header.d=notary.example; dmarc=pass header.from=notary.example`,
+      `ARC-Seal: i=2; a=rsa-sha256; cv=fail; d=google.com; s=arc-20260327;`,
+      `Return-Path: <${gmailCaf}>`,
+      `X-Forwarded-For: ${gmailOwner} inbox+0123456789abcdef01234567@in.mnevie.com`,
+      "From: Notary <counsel@notary.example>",
+      "Subject: Closing documents",
+      "",
+      "Please review.",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(diagnosticArcFailRaw, {
+        verifiedAccountEmails: [gmailOwner],
+        addressToken: "0123456789abcdef01234567",
+      }),
+    ).toMatchObject({
+      allowed: true,
+      kind: "verified_mail",
+      forwardingMailbox: gmailOwner,
+      fromEmail: "counsel@notary.example",
+      forwardingMode: "auto",
+      authSummary: {
+        arcCv: "fail",
+        forwardingHeaderUsed: "return-path-caf",
+      },
+    });
+
+    const mtaArcFailRaw = [
+      `Authentication-Results: mx.resend.com; spf=pass smtp.mailfrom=${gmailCaf}; dkim=pass header.d=notary.example; dmarc=pass; arc=fail`,
+      `Return-Path: <${gmailCaf}>`,
+      "From: Notary <counsel@notary.example>",
+      "Subject: Receiving MTA arc=fail",
+      "",
+      "Should still fail.",
+    ].join("\r\n");
+
+    expect(
+      evaluateD16Gate(mtaArcFailRaw, {
+        verifiedAccountEmails: [gmailOwner],
+        addressToken: "0123456789abcdef01234567",
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+  });
+
+  it("allows Gmail unverified-forwarding.1e100.net spf=softfail CAF forwards only when FCrDNS-verified", async () => {
+    const gmailDomain = ["gmail", "com"].join(".");
+    const gmailOwner = ["alice", gmailDomain].join("@");
+    const gmailCaf = [
+      `alice+caf_=inbox+0123456789abcdef01234567=in.mnevie.com`,
+      gmailDomain,
+    ].join("@");
+    const testIp = "198.51.100.66";
+
+    const buildUnverifiedForwardRaw = (dkimPart: string) =>
+      [
+        `Received-SPF: softfail (receive.forge.rmta.net: spf softfail for domain of ${gmailDomain}) client-ip=${testIp}; envelope-from=${gmailCaf}; helo=66.r1.unverified-forwarding.1e100.net;`,
+        `Authentication-Results: receive.forge.rmta.net; spf=softfail smtp.mailfrom=${gmailCaf}; ${dkimPart}; dmarc=none header.from=travel.example`,
+        `Return-Path: <${gmailCaf}>`,
+        `X-Forwarded-For: ${gmailOwner} inbox+0123456789abcdef01234567@in.mnevie.com`,
+        "From: Travel Agency <sales@travel.example>",
+        "Subject: RE: Family Trip",
+        "",
+        "Itinerary attached.",
+      ].join("\r\n");
+
+    const rawWithDkimPass = buildUnverifiedForwardRaw("dkim=pass header.d=travel.example");
+    const rawWithDkimNone = buildUnverifiedForwardRaw("dkim=none");
+
+    expect(
+      extractGoogleUnverifiedForwardingCandidateIp(rawWithDkimPass, {
+        verifiedAccountEmails: [gmailOwner],
+        addressToken: "0123456789abcdef01234567",
+      }),
+    ).toBe(testIp);
+
+    // Allowed when FCrDNS-verified (both dkim=pass and dkim=none)
+    for (const raw of [rawWithDkimPass, rawWithDkimNone]) {
+      expect(
+        evaluateD16Gate(raw, {
+          verifiedAccountEmails: [gmailOwner],
+          addressToken: "0123456789abcdef01234567",
+          verifiedGoogleUnverifiedForwardingIps: new Set([testIp]),
+        }),
+      ).toMatchObject({
+        allowed: true,
+        kind: "verified_mail",
+        forwardingMailbox: gmailOwner,
+        fromEmail: "sales@travel.example",
+        forwardingMode: "auto",
+        authSummary: {
+          forwardingHeaderUsed: "return-path-caf-unverified-forwarding",
+        },
+      });
+    }
+
+    // Rejected when NOT FCrDNS-verified
+    expect(
+      evaluateD16Gate(rawWithDkimPass, {
+        verifiedAccountEmails: [gmailOwner],
+        addressToken: "0123456789abcdef01234567",
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    expect(
+      evaluateD16Gate(rawWithDkimNone, {
+        verifiedAccountEmails: [gmailOwner],
+        addressToken: "0123456789abcdef01234567",
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "auth_failed",
+    });
+
+    // Rejected when CAF token is wrong or mailbox is not verified, even if IP is verified
+    expect(
+      evaluateD16Gate(rawWithDkimPass, {
+        verifiedAccountEmails: [gmailOwner],
+        addressToken: "wrongtoken00000000000000",
+        verifiedGoogleUnverifiedForwardingIps: new Set([testIp]),
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "spoof",
+    });
+
+    expect(
+      evaluateD16Gate(rawWithDkimPass, {
+        verifiedAccountEmails: [["bob", gmailDomain].join("@")],
+        addressToken: "0123456789abcdef01234567",
+        verifiedGoogleUnverifiedForwardingIps: new Set([testIp]),
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "foreign_sender",
+    });
+
+    // FCrDNS helper tests
+    expect(
+      await verifyGoogleUnverifiedForwardingIp(testIp, {
+        reverse: async () => ["66.r1.unverified-forwarding.1e100.net."],
+        resolve4: async () => [testIp],
+      }),
+    ).toBe(true);
+
+    expect(
+      await verifyGoogleUnverifiedForwardingIp(testIp, {
+        reverse: async () => ["mail.attacker.example"],
+        resolve4: async () => [testIp],
+      }),
+    ).toBe(false);
+
+    expect(
+      await verifyGoogleUnverifiedForwardingIp(testIp, {
+        reverse: async () => ["66.r1.unverified-forwarding.1e100.net"],
+        resolve4: async () => ["198.51.100.99"],
+      }),
+    ).toBe(false);
+
+    expect(
+      await verifyGoogleUnverifiedForwardingIp(testIp, {
+        reverse: async () => {
+          throw new Error("DNS failure");
+        },
+        resolve4: async () => [testIp],
+      }),
+    ).toBe(false);
+  });
+
+  it("decodes RFC 2047 UTF-8 Base64 and Quoted-Printable subject previews", () => {
+    const encodedBase64 = `=?utf-8?B?${Buffer.from("RE: Réservation propriété", "utf8").toString("base64")}?=`;
+    expect(sanitizeEmailSubjectPreview(encodedBase64)).toBe("RE: Réservation propriété");
+    expect(sanitizeEmailSubjectPreview("=?UTF-8?Q?R=C3=A9servation_confirme=C3=A9?= 2026")).toBe(
+      "Réservation confirmeé 2026",
+    );
+    expect(sanitizeEmailSubjectPreview("=?utf-8?B?SGVsbG8=?= =?utf-8?B?V29ybGQ=?=")).toBe(
+      "HelloWorld",
+    );
   });
 });

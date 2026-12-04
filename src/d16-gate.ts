@@ -1,4 +1,10 @@
 import {
+  reverse as dnsReverse,
+  resolve4 as dnsResolve4,
+  resolve6 as dnsResolve6,
+} from "node:dns/promises";
+import { isIP } from "node:net";
+import {
   extractBareEmailAddress,
   type EmailForwardingProvider,
   type EmailQuarantineReason,
@@ -373,10 +379,10 @@ export function evaluateAuthSummary(
   }
 
   // Only arc=pass asserted by the receiving MTA's topmost Authentication-Results counts.
+  // Diagnostic raw ARC-Seal cv=fail headers must not override passing receiving-MTA checks.
   const hasArcPass = arc === "pass";
   const hasExplicitFail =
     arc === "fail" ||
-    arcCv === "fail" ||
     ((spf === "fail" || dkim === "fail" || dmarc === "fail") && !hasArcPass);
 
   const cryptoPassed =
@@ -558,6 +564,160 @@ export type D16GateResult =
       authSummary: EmailAuthSummary;
     };
 
+const GOOGLE_UNVERIFIED_FORWARDING_SUFFIX = ".unverified-forwarding.1e100.net";
+const DEFAULT_FCRDNS_TIMEOUT_MS = 2000;
+
+function normalizeDnsHostname(host: string): string {
+  return host.trim().replace(/\.+$/, "").toLowerCase();
+}
+
+function isGoogleUnverifiedForwardingHostname(host: string): boolean {
+  const normalized = normalizeDnsHostname(host);
+  return (
+    normalized.endsWith(GOOGLE_UNVERIFIED_FORWARDING_SUFFIX) &&
+    normalized.length > GOOGLE_UNVERIFIED_FORWARDING_SUFFIX.length
+  );
+}
+
+function isParsedRawHeaders(
+  value: Buffer | string | ParsedRawHeaders,
+): value is ParsedRawHeaders {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Buffer.isBuffer(value) &&
+    "getFirst" in value &&
+    "getAll" in value
+  );
+}
+
+export function extractGoogleUnverifiedForwardingCandidateIp(
+  rawMimeOrHeaders: Buffer | string | ParsedRawHeaders,
+  options: {
+    verifiedAccountEmails: readonly string[];
+    forwardingDomain?: string;
+    addressToken?: string;
+    trustedAuthResultsServId?: string;
+  },
+): string | null {
+  const headers = isParsedRawHeaders(rawMimeOrHeaders)
+    ? rawMimeOrHeaders
+    : parseRawRfc5322Headers(rawMimeOrHeaders);
+
+  const authEval = evaluateAuthSummary(headers, {
+    trustedAuthResultsServId: options.trustedAuthResultsServId,
+  });
+
+  if (authEval.summary.spf !== "softfail" || authEval.explicitFailure) {
+    return null;
+  }
+
+  const returnPathRaw = headers.getFirst("return-path");
+  const returnPathEmail = returnPathRaw ? extractBareEmailAddress(returnPathRaw) : null;
+  if (!returnPathEmail || !authEval.allSpfMailfroms.includes(returnPathEmail)) {
+    return null;
+  }
+
+  const forwardingDomain = (options.forwardingDomain ?? "in.mnevie.com").toLowerCase();
+  const caf = parseCafBounceEmail(returnPathEmail, forwardingDomain, options.addressToken);
+  if (!caf || !caf.isExactTokenMatch) {
+    return null;
+  }
+
+  const verifiedSet = new Set(options.verifiedAccountEmails.map((e) => e.trim().toLowerCase()));
+  const verifiedList = [...verifiedSet];
+  if (!verifiedSet.has(caf.baseEmail) && !isAliasOfVerifiedEmail(caf.baseEmail, verifiedList)) {
+    return null;
+  }
+
+  // Inspect ONLY the topmost Received-SPF header from the receiving MTA.
+  const topmostReceivedSpf = headers.getFirst("received-spf");
+  if (!topmostReceivedSpf || !/^softfail\b/i.test(topmostReceivedSpf.trim())) {
+    return null;
+  }
+
+  const envelopeFromTokens = extractRawTagTokens(
+    topmostReceivedSpf,
+    /\benvelope-from\s*=\s*"?<?([^\s;>"]+)>?"?/gi,
+  );
+  const envelopeFromEmail = envelopeFromTokens[0]
+    ? extractBareEmailAddress(envelopeFromTokens[0])
+    : null;
+  if (envelopeFromEmail !== returnPathEmail) {
+    return null;
+  }
+
+  const heloTokens = extractRawTagTokens(
+    topmostReceivedSpf,
+    /\bhelo\s*=\s*"?([^\s;"]+)"?/gi,
+  );
+  const heloHost = heloTokens[0];
+  if (!heloHost || !isGoogleUnverifiedForwardingHostname(heloHost)) {
+    return null;
+  }
+
+  const clientIpTokens = extractRawTagTokens(
+    topmostReceivedSpf,
+    /\bclient-ip\s*=\s*"?([^\s;"]+)"?/gi,
+  );
+  const clientIp = clientIpTokens[0]?.trim().toLowerCase();
+  if (!clientIp || isIP(clientIp) === 0) {
+    return null;
+  }
+
+  return clientIp;
+}
+
+export async function verifyGoogleUnverifiedForwardingIp(
+  ip: string,
+  deps?: {
+    reverse?: (ip: string) => Promise<string[]>;
+    resolve4?: (host: string) => Promise<string[]>;
+    resolve6?: (host: string) => Promise<string[]>;
+    timeoutMs?: number;
+  },
+): Promise<boolean> {
+  const normalizedIp = ip.trim().toLowerCase();
+  const ipVersion = isIP(normalizedIp);
+  if (ipVersion === 0) {
+    return false;
+  }
+
+  const reverseFn = deps?.reverse ?? dnsReverse;
+  const resolveFn =
+    ipVersion === 4 ? (deps?.resolve4 ?? dnsResolve4) : (deps?.resolve6 ?? dnsResolve6);
+  const timeoutMs = deps?.timeoutMs ?? DEFAULT_FCRDNS_TIMEOUT_MS;
+
+  const verifyPromise = (async (): Promise<boolean> => {
+    const ptrHosts = await reverseFn(normalizedIp);
+    const matchingHosts = ptrHosts
+      .map(normalizeDnsHostname)
+      .filter(isGoogleUnverifiedForwardingHostname);
+    for (const host of matchingHosts) {
+      const addresses = await resolveFn(host);
+      if (addresses.some((addr) => addr.trim().toLowerCase() === normalizedIp)) {
+        return true;
+      }
+    }
+    return false;
+  })();
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+
+  try {
+    return await Promise.race([verifyPromise.catch(() => false), timeoutPromise]);
+  } catch {
+    return false;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export function evaluateD16Gate(
   rawMime: Buffer | string,
   options: {
@@ -565,6 +725,7 @@ export function evaluateD16Gate(
     forwardingDomain?: string;
     addressToken?: string;
     trustedAuthResultsServId?: string;
+    verifiedGoogleUnverifiedForwardingIps?: ReadonlySet<string>;
   },
 ): D16GateResult {
   const headers = parseRawRfc5322Headers(rawMime);
@@ -580,8 +741,13 @@ export function evaluateD16Gate(
   });
   const summary: EmailAuthSummary = { ...authEval.summary };
 
+  const candidateUnverifiedIp = extractGoogleUnverifiedForwardingCandidateIp(headers, options);
+  const isVerifiedGoogleUnverifiedForwarding =
+    candidateUnverifiedIp !== null &&
+    options.verifiedGoogleUnverifiedForwardingIps?.has(candidateUnverifiedIp) === true;
+
   // 1. Cryptographic authentication (including non-empty passingDomains) must pass before trusting any header
-  if (!authEval.cryptoPassed) {
+  if (!authEval.cryptoPassed && !(!authEval.explicitFailure && isVerifiedGoogleUnverifiedForwarding)) {
     const hadUnattributedPass =
       !authEval.explicitFailure &&
       (authEval.summary.dkim === "pass" ||
@@ -694,21 +860,31 @@ export function evaluateD16Gate(
     if (email) explicitForwardingHeaders.push({ source: "x-google-original-from", email });
   }
 
-  // 3A. Auto-forward Case A: Gmail/Workspace CAF bounce (Return-Path AND spf=pass smtp.mailfrom exact match)
-  if (
+  // 3A. Auto-forward Case A: Gmail/Workspace CAF bounce (Return-Path AND spf=pass smtp.mailfrom exact match,
+  // or FCrDNS-verified *.unverified-forwarding.1e100.net Gmail relay with matching CAF Return-Path)
+  const cafBounceMailbox =
     authEval.summary.spf === "pass" &&
     returnPathEmail !== null &&
     passingSpfMailfrom !== null &&
     returnPathEmail === passingSpfMailfrom
-  ) {
+      ? passingSpfMailfrom
+      : isVerifiedGoogleUnverifiedForwarding && returnPathEmail !== null
+        ? returnPathEmail
+        : null;
+  const cafForwardingHeader =
+    authEval.summary.spf === "pass"
+      ? "return-path-caf"
+      : "return-path-caf-unverified-forwarding";
+
+  if (cafBounceMailbox !== null) {
     const caf = parseCafBounceEmail(
-      passingSpfMailfrom,
+      cafBounceMailbox,
       forwardingDomain,
       options.addressToken,
     );
     if (caf && caf.isExactTokenMatch) {
       if (verifiedSet.has(caf.baseEmail)) {
-        summary.forwardingHeaderUsed = "return-path-caf";
+        summary.forwardingHeaderUsed = cafForwardingHeader;
         return {
           allowed: true,
           kind: "verified_mail",
@@ -719,7 +895,7 @@ export function evaluateD16Gate(
         };
       }
       if (isAliasOfVerifiedEmail(caf.baseEmail, verifiedList)) {
-        summary.forwardingHeaderUsed = "return-path-caf";
+        summary.forwardingHeaderUsed = cafForwardingHeader;
         return {
           allowed: false,
           reason: "alias_mismatch",

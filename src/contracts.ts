@@ -111,11 +111,54 @@ export const ResendWebhookEventSchema = z.object({
 });
 export type ResendWebhookEvent = z.infer<typeof ResendWebhookEventSchema>;
 
+function decodeRfc2047EncodedWords(input: string): string {
+  // Collapse linear whitespace between adjacent RFC 2047 encoded-words (RFC 2047 §6.2)
+  const collapsed = input.replace(/\?=\s+=\?/g, "?==?");
+  return collapsed.replace(
+    /=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g,
+    (fullMatch, rawCharset: string, rawEncoding: string, rawPayload: string) => {
+      try {
+        const charset = rawCharset.trim().toLowerCase();
+        const encoding = rawEncoding.toUpperCase();
+        let bytes: Uint8Array;
+        if (encoding === "B") {
+          const buf = Buffer.from(rawPayload, "base64");
+          bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        } else {
+          // Q-encoding: '_' represents space, '=XX' represents a hex byte
+          const byteList: number[] = [];
+          for (let i = 0; i < rawPayload.length; i += 1) {
+            const ch = rawPayload[i]!;
+            if (ch === "_") {
+              byteList.push(0x20);
+            } else if (ch === "=" && i + 2 < rawPayload.length) {
+              const hex = rawPayload.slice(i + 1, i + 3);
+              if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+                byteList.push(Number.parseInt(hex, 16));
+                i += 2;
+                continue;
+              }
+              byteList.push(ch.charCodeAt(0));
+            } else {
+              byteList.push(ch.charCodeAt(0));
+            }
+          }
+          bytes = new Uint8Array(byteList);
+        }
+        return new TextDecoder(charset, { fatal: false }).decode(bytes);
+      } catch {
+        return fullMatch;
+      }
+    },
+  );
+}
+
 export function sanitizeEmailSubjectPreview(
   subject: string | null | undefined,
 ): string | undefined {
   if (typeof subject !== "string") return undefined;
-  const cleaned = Array.from(subject)
+  const decoded = decodeRfc2047EncodedWords(subject);
+  const cleaned = Array.from(decoded)
     .map((ch) => {
       const code = ch.charCodeAt(0);
       return code < 32 || code === 127 ? " " : ch;
