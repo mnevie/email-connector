@@ -50,15 +50,104 @@ export const EmailResolveResponseSchema = z.discriminatedUnion("found", [
     found: z.literal(true),
     installationId: z.string().uuid(),
     forwardingAddressId: z.string().uuid(),
-    status: z.enum(["active", "disabled"]),
+    status: z.enum(["active", "paused", "disabled"]),
+    paused: z.boolean().default(false),
     verifiedAccountEmails: z.array(z.string().email()),
     excludedSenders: z.array(z.string()),
     dailyCap: z.number().int().positive(),
     processedCountToday: z.number().int().nonnegative(),
     processedCountDate: z.string().nullable(),
+    brainAuthorityMode: z.enum(["cloud_legacy", "desktop_primary"]).default("cloud_legacy"),
+    activeVaultId: z.string().nullable().default(null),
+    inboxPublicKeyBase64: z.string().nullable().default(null),
+    recipientKeyFingerprint: z.string().nullable().default(null),
   }),
 ]);
 export type EmailResolveResponse = z.infer<typeof EmailResolveResponseSchema>;
+
+export const PendingInboxAttachmentUploadSchema = z
+  .object({
+    attachmentId: z.string().uuid().optional(),
+    mimeType: z.string().min(1).max(255),
+    byteLength: z.number().int().positive().max(25 * 1024 * 1024),
+    ciphertextSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+    wrappedObjectKey: z.string().min(1),
+    keyWrapAlgorithm: z.string().min(1).max(128),
+    nonce: z.string().min(1),
+    ciphertextB64: z.string().min(1),
+  })
+  .strict();
+export type PendingInboxAttachmentUpload = z.infer<typeof PendingInboxAttachmentUploadSchema>;
+
+export const PendingInboxEnqueueRequestSchema = z
+  .object({
+    kind: z.enum([
+      "ai_capture",
+      "email_forward",
+      "organizer_activity",
+      "calendar_change",
+      "contacts_change",
+      "profile_correction",
+    ]),
+    sourceDomain: z.enum([
+      "Communication",
+      "Actions & Coordination",
+      "Integrations",
+      "Interaction",
+    ]),
+    sourceRefId: z.string().min(1).max(256).optional(),
+    encryptionAlgorithm: z.string().min(1).max(128),
+    ciphertextB64: z.string().min(1),
+    ephemeralPublicKey: z.string().min(1).nullable().optional(),
+    wrappedDek: z.string().min(1).nullable().optional(),
+    nonce: z.string().min(1),
+    payloadSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+    recipientKeyFingerprint: z.string().min(1).max(128).optional(),
+    occurredAt: z.string().datetime({ offset: true }),
+    attachments: z.array(PendingInboxAttachmentUploadSchema).max(20).default([]),
+  })
+  .strict();
+export type PendingInboxEnqueueRequest = z.input<typeof PendingInboxEnqueueRequestSchema>;
+export type PendingInboxEnqueueRequestOutput = z.output<typeof PendingInboxEnqueueRequestSchema>;
+
+export const EmailPendingInboxSubmitRequestSchema = z
+  .object({
+    installationId: z.string().uuid(),
+    forwardingAddressId: z.string().uuid(),
+    item: PendingInboxEnqueueRequestSchema,
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.item.kind !== "email_forward") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["item", "kind"],
+        message: "Email pending inbox submission requires item.kind = 'email_forward'",
+      });
+    }
+    if (val.item.sourceDomain !== "Communication") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["item", "sourceDomain"],
+        message: "Email pending inbox submission requires item.sourceDomain = 'Communication'",
+      });
+    }
+  });
+export type EmailPendingInboxSubmitRequest = z.input<typeof EmailPendingInboxSubmitRequestSchema>;
+
+export const EmailPendingInboxSubmitResponseSchema = z
+  .object({
+    itemId: z.string().uuid(),
+    organizerEventSeq: z.number().int().positive(),
+    deduplicated: z.boolean(),
+    attachmentIds: z.array(z.string().uuid()),
+    dateStr: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    processedCountForDate: z.number().int().nonnegative(),
+    dailyCap: z.number().int().positive(),
+    quotaWarning: z.boolean(),
+  })
+  .strict();
+export type EmailPendingInboxSubmitResponse = z.infer<typeof EmailPendingInboxSubmitResponseSchema>;
 
 export const EmailDispositionRequestSchema = z
   .object({

@@ -6,7 +6,10 @@ import {
   type EmailForwardingProvider,
   type EmailQuarantineReason,
 } from "./contracts.js";
-import type { ControlPlaneClient } from "./control-plane.js";
+import {
+  ControlPlaneTransientError,
+  type ControlPlaneClient,
+} from "./control-plane.js";
 import {
   evaluateD16Gate,
   extractGoogleUnverifiedForwardingCandidateIp,
@@ -16,11 +19,16 @@ import {
 import { buildEmailIngestEvent, parseEmailMime } from "./mime-processor.js";
 import { evaluateEmailPrefilter } from "./prefilter.js";
 import type { ResendReceivingClient } from "./resend-client.js";
+import {
+  VaultSealError,
+  buildSealedEmailPendingInboxItem,
+} from "./vault-seal.js";
 
 export type ProcessEmailOutcome =
   | { status: "ignored_no_forwarding_recipient" }
   | { status: "ignored_unknown_recipient" }
   | { status: "forwarding_disabled" }
+  | { status: "forwarding_paused" }
   | { status: "quarantined"; reason: EmailQuarantineReason }
   | { status: "confirmation"; provider: EmailForwardingProvider }
   | { status: "skipped_security"; reason: string }
@@ -34,10 +42,15 @@ export type ProcessEmailOutcome =
     }
   | {
       status: "processed";
+      deliveryTarget?: "ingest_events" | "pending_inbox";
       sourceEventId: string;
       receiptId: string;
+      itemId?: string;
+      organizerEventSeq?: number;
       processedCountToday: number;
       dailyCap: number;
+      quotaWarning?: boolean;
+      dateStr?: string;
     };
 
 export interface InboundEmailPipelineDeps {
@@ -51,7 +64,8 @@ export interface InboundEmailPipelineDeps {
     | "recordDisposition"
     | "createInstallationClient"
     | "invalidateInstallationToken"
-  >;
+  > &
+    Partial<Pick<ControlPlaneClient, "submitPendingInboxEmail">>;
   fetchImpl?: typeof fetch;
   verifyUnverifiedForwardingIp?: (ip: string) => Promise<boolean>;
 }
@@ -100,6 +114,18 @@ export async function processInboundResendEmail(
   }
   if (resolved.status === "disabled") {
     return { status: "forwarding_disabled" };
+  }
+  if (resolved.status === "paused" || resolved.paused) {
+    return { status: "forwarding_paused" };
+  }
+  if (
+    resolved.brainAuthorityMode === "desktop_primary" &&
+    !resolved.inboxPublicKeyBase64?.trim()
+  ) {
+    throw new ControlPlaneTransientError(
+      503,
+      "inbox_key_unavailable: desktop_primary account has no registered inboxPublicKey",
+    );
   }
 
   if (!emailDetail) {
@@ -218,7 +244,63 @@ export async function processInboundResendEmail(
     return { status: prefilter.disposition, reason: prefilter.reason };
   }
 
-  // 5. D23 150/day cap check (omit dateStr so ingestion-api owns UTC day boundary)
+  // 5. Authority-aware routing (desktop_primary -> Encrypted Pending Inbox + Always-Ingest; cloud_legacy -> ingest/events)
+  if (resolved.brainAuthorityMode === "desktop_primary") {
+    const publicKey = resolved.inboxPublicKeyBase64?.trim();
+    if (!publicKey) {
+      throw new ControlPlaneTransientError(
+        503,
+        "inbox_key_unavailable: desktop_primary account has no registered inboxPublicKey",
+      );
+    }
+    if (!deps.controlPlane.submitPendingInboxEmail) {
+      throw new ControlPlaneTransientError(
+        503,
+        "ControlPlaneClient does not implement submitPendingInboxEmail",
+      );
+    }
+
+    let sealed: ReturnType<typeof buildSealedEmailPendingInboxItem>;
+    try {
+      sealed = buildSealedEmailPendingInboxItem({
+        emailId: webhookData.emailId,
+        parsed,
+        rawHeaders: headers,
+        forwardingMode: d16.forwardingMode,
+        listUnsubscribe: prefilter.listUnsubscribe,
+        verifiedAccountEmails: resolved.verifiedAccountEmails,
+        recipientPublicKey: publicKey,
+        expectedKeyFingerprint: resolved.recipientKeyFingerprint,
+        maxAttachmentBytes: deps.maxAttachmentBytes,
+      });
+    } catch (err) {
+      if (err instanceof VaultSealError) {
+        throw new ControlPlaneTransientError(503, err.message);
+      }
+      throw err;
+    }
+
+    const submitRes = await deps.controlPlane.submitPendingInboxEmail({
+      installationId: resolved.installationId,
+      forwardingAddressId: resolved.forwardingAddressId,
+      item: sealed.item,
+    });
+
+    return {
+      status: "processed",
+      deliveryTarget: "pending_inbox",
+      sourceEventId: sealed.sourceEventId,
+      receiptId: submitRes.itemId,
+      itemId: submitRes.itemId,
+      organizerEventSeq: submitRes.organizerEventSeq,
+      processedCountToday: submitRes.processedCountForDate,
+      dailyCap: submitRes.dailyCap,
+      quotaWarning: submitRes.quotaWarning,
+      dateStr: submitRes.dateStr,
+    };
+  }
+
+  // 5b. cloud_legacy: D23 150/day cap check (omit dateStr so ingestion-api owns UTC day boundary)
   const capCheck = await deps.controlPlane.recordDisposition({
     installationId: resolved.installationId,
     forwardingAddressId: resolved.forwardingAddressId,
