@@ -117,7 +117,8 @@ export interface EmailConnectorServerDeps {
     | "recordDisposition"
     | "createInstallationClient"
     | "invalidateInstallationToken"
-  >;
+  > &
+    Partial<Pick<ControlPlaneClient, "submitPendingInboxEmail">>;
   nowSec?: () => number;
   log?: (entry: Record<string, unknown>) => void;
 }

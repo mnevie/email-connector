@@ -20,6 +20,14 @@ export {
 export { verifySvixWebhookSignature, signSvixWebhook } from "./svix.js";
 export { ResendReceivingClient } from "./resend-client.js";
 export { ControlPlaneClient } from "./control-plane.js";
+export {
+  VaultSealError,
+  buildSealedEmailPendingInboxItem,
+  computePublicKeyFingerprint,
+  parseInboxPublicKey,
+  sealAttachmentWithRandomDek,
+  sealPendingInboxPayload,
+} from "./vault-seal.js";
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const config = loadConfig();

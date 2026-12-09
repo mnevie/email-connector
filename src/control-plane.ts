@@ -5,6 +5,10 @@ import {
   EmailDispositionRequestSchema,
   type EmailDispositionResponse,
   EmailDispositionResponseSchema,
+  type EmailPendingInboxSubmitRequest,
+  EmailPendingInboxSubmitRequestSchema,
+  type EmailPendingInboxSubmitResponse,
+  EmailPendingInboxSubmitResponseSchema,
   type EmailResolveResponse,
   EmailResolveResponseSchema,
 } from "./contracts.js";
@@ -210,6 +214,17 @@ export class ControlPlaneClient {
       "/connector/email/dispositions",
       validated,
       (json) => EmailDispositionResponseSchema.parse(json),
+    );
+  }
+
+  async submitPendingInboxEmail(
+    request: EmailPendingInboxSubmitRequest,
+  ): Promise<EmailPendingInboxSubmitResponse> {
+    const validated = EmailPendingInboxSubmitRequestSchema.parse(request);
+    return this.postControlPlaneJson(
+      "/connector/email/pending-inbox",
+      validated,
+      (json) => EmailPendingInboxSubmitResponseSchema.parse(json),
     );
   }
 
