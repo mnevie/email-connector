@@ -7,7 +7,7 @@ export const ResendReceivingEmailSchema = z.object({
   created_at: z.string().optional(),
   subject: z.string().nullable().optional(),
   message_id: z.string().nullable().optional(),
-  headers: z.record(z.unknown()).nullable().optional(),
+  headers: z.record(z.string(), z.unknown()).nullable().optional(),
   raw: z
     .object({
       download_url: z.string().url(),

@@ -157,7 +157,7 @@ export const EmailDispositionRequestSchema = z
     senderEmail: z.string().trim().min(1).max(320).optional(),
     reason: EmailQuarantineReasonSchema.optional(),
     subjectPreview: z.string().max(240).optional(),
-    authSummary: z.record(z.unknown()).optional(),
+    authSummary: z.record(z.string(), z.unknown()).optional(),
     provider: EmailForwardingProviderSchema.optional(),
     confirmationCode: z.string().trim().min(1).max(128).optional(),
     confirmationUrl: z
@@ -196,7 +196,7 @@ export const ResendEmailReceivedDataSchema = z.object({
 export const ResendWebhookEventSchema = z.object({
   type: z.string().min(1),
   created_at: z.string().optional(),
-  data: z.record(z.unknown()),
+  data: z.record(z.string(), z.unknown()),
 });
 export type ResendWebhookEvent = z.infer<typeof ResendWebhookEventSchema>;
 
