@@ -1,3 +1,5 @@
+> **DECOMMISSIONED & ARCHIVED:** `mnevie/email-connector` has been decommissioned following the cutover to Desktop Personal Brain (`desktop_primary`). Email ingestion is superseded by Mnevie Desktop ([`mnevie/messaging-connector`](https://github.com/mnevie/messaging-connector)) and Cloud Organizer email forwarding.
+
 # Mnevie Email Connector
 
 Hosted stateless inbound email connector for [Mnevie](https://mnevie.com), licensed under the Apache License, Version 2.0.
